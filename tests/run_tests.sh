@@ -18,13 +18,9 @@ run_test() {
     echo ""
 }
 
-run_test "$SCRIPT_DIR/test_help_output.sh"
-run_test "$SCRIPT_DIR/test_menu_source.sh"
-run_test "$SCRIPT_DIR/test_greeter_source.sh"
-run_test "$SCRIPT_DIR/test_debian_detection.sh"
-run_test "$SCRIPT_DIR/test_shellcheck.sh"
-run_test "$SCRIPT_DIR/test_sandbox_run.sh"
-run_test "$SCRIPT_DIR/test_idempotency.sh"
+for test_file in "$SCRIPT_DIR"/test_*.sh; do
+    run_test "$test_file"
+done
 
 echo "================================================"
 if [ "$any_failed" = true ]; then

@@ -43,6 +43,7 @@ assert_contains "or all"                 "or all" "$HELP_OUTPUT"
 
 echo ""
 echo "--- Install flags ---"
+assert_contains "Niri APT package flag" "--niri-package" "$HELP_OUTPUT"
 assert_contains "greeter install flag"   "--install-noctalia-greeter" "$HELP_OUTPUT"
 
 echo ""

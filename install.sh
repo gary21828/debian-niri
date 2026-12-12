@@ -31,18 +31,6 @@ cleanup_on_exit() {
 }
 trap cleanup_on_exit EXIT
 
-# Minimal Debian installations do not always include sudo. When we are already
-# root, provide a transparent wrapper so every privileged call below can keep
-# using `sudo` unchanged. Otherwise fail early with a clear instruction.
-if ! command -v sudo >/dev/null 2>&1; then
-    if [ "$(id -u)" -ne 0 ]; then
-        echo "Error: sudo is not installed and this script is not running as root." >&2
-        echo "Install sudo, or re-run the script as root." >&2
-        exit 1
-    fi
-    sudo() { "$@"; }
-fi
-
 # Put the rustup-installed toolchain (cargo, rustc) on PATH
 source_cargo_env() {
     if [ -f "$HOME/.cargo/env" ]; then
@@ -71,6 +59,8 @@ INSTALL_YAZI=false
 INSTALL_FONT=false
 INSTALL_NVIM=false
 INSTALL_NOCTALIA_GREETER=false
+NIRI_PACKAGE=false
+NIRI_INSTALLED=false
 
 # Any explicitly requested component turns off the "install everything core" default
 select_component() {
@@ -83,6 +73,10 @@ while [[ $# -gt 0 ]]; do
     case $1 in
         --ask-step)
             ASK_STEP=true
+            shift
+            ;;
+        --niri-package)
+            NIRI_PACKAGE=true
             shift
             ;;
         --menu)
@@ -164,6 +158,7 @@ while [[ $# -gt 0 ]]; do
             echo ""
             echo "Options:"
             echo "  --ask-step        Interactive mode - prompt before each core installation step"
+            echo "  --niri-package    Use the APT package for Niri (requires a configured APT source)"
             echo "  --menu            Show interactive menu to select components"
             echo "  --upgrade <type>  Upgrade components: niri, noctalia, greeter, or all"
             echo "  --install-vscode  Install Visual Studio Code with Wayland support"
@@ -212,7 +207,11 @@ show_interactive_menu() {
     echo ""
     echo "Core Components:"
     echo "  [1] System dependencies (build tools, Rust, and prerequisites)"
-    echo "  [2] Niri compositor (build from source)"
+    if [ "$NIRI_PACKAGE" = true ]; then
+        echo "  [2] Niri compositor (APT package)"
+    else
+        echo "  [2] Niri compositor (build from source)"
+    fi
     echo "  [3] Noctalia"
     echo "  [4] Noctalia Greeter"
     echo ""
@@ -280,6 +279,18 @@ show_interactive_menu() {
         esac
     done
 }
+
+# Minimal Debian installations do not always include sudo. When we are already
+# root, provide a transparent wrapper so every privileged call below can keep
+# using `sudo` unchanged. Otherwise fail early with a clear instruction.
+if ! command -v sudo >/dev/null 2>&1; then
+    if [ "$(id -u)" -ne 0 ]; then
+        echo "Error: sudo is not installed and this script is not running as root." >&2
+        echo "Install sudo, or re-run the script as root." >&2
+        exit 1
+    fi
+    sudo() { "$@"; }
+fi
 
 # Initialize installation flags for core components
 INSTALL_DEPS=false
@@ -516,10 +527,60 @@ build_noctalia_greeter() {
     echo "Noctalia Greeter installed successfully!"
 }
 
-# Dispatch a component name to its build+install routine
+# Files written by the source path can override the packaged login session.
+check_niri_package_migration() {
+    local file stale=() units="$HOME/.config/systemd/user"
+    local desktop=/usr/share/wayland-sessions/niri.desktop
+    local paths=(/usr/local/bin/niri /usr/local/bin/niri-session
+        "$units/niri.service" "$units/niri-shutdown.target")
+    if [ "${XDG_CONFIG_HOME:-$HOME/.config}" != "$HOME/.config" ]; then
+        units="$XDG_CONFIG_HOME/systemd/user"
+        paths+=("$units/niri.service" "$units/niri-shutdown.target")
+    fi
+    for file in "${paths[@]}"; do
+        if [ -e "$file" ] || [ -L "$file" ]; then
+            stale+=("$file")
+        fi
+    done
+    if grep -Eq '^Exec=[[:space:]]*/usr/local/bin/niri(-session)?([[:space:]]|$)' "$desktop" 2>/dev/null; then
+        stale+=("$desktop")
+    fi
+    if [ "${#stale[@]}" -gt 0 ]; then
+        echo "Error: these files can override the packaged Niri session:" >&2
+        printf '  %s\n' "${stale[@]}" >&2
+        echo "From another session or TTY, review and back up the listed files before retrying." >&2
+        return 1
+    fi
+}
+
+install_niri_package() {
+    local candidate installed
+    update_package_lists
+    candidate="$(LC_ALL=C apt-cache policy niri | awk '$1 == "Candidate:" { print $2 }')"
+    if [ -z "$candidate" ] || [ "$candidate" = "(none)" ]; then
+        echo "Error: APT has no Niri candidate. Configure an APT source for your Debian release; see README.md." >&2
+        echo "To build from source instead, rerun without --niri-package." >&2
+        return 1
+    fi
+    sudo apt-get install -y niri
+    if ! installed="$(dpkg-query -W -f='${Status} ${Version}' niri)" ||
+        [[ "$installed" != "install ok installed "* ]]; then
+        echo "Error: APT did not leave Niri fully installed." >&2
+        return 1
+    fi
+    echo "Niri ${installed#install ok installed } installed from APT."
+}
+
+# Dispatch a component name to its install routine
 build_component() {
     case "$1" in
-        niri)     build_niri ;;
+        niri)
+            if [ "$NIRI_PACKAGE" = true ]; then
+                install_niri_package
+            else
+                build_niri
+            fi
+            ;;
         noctalia) build_noctalia ;;
         greeter)  build_noctalia_greeter ;;
         *)
@@ -638,6 +699,21 @@ ensure_build_prereqs() {
     done
 }
 
+install_rust_toolchain() {
+    # Install Rust toolchain
+    echo "Installing Rust toolchain..."
+    if ! command -v rustc >/dev/null 2>&1 || ! command -v cargo >/dev/null 2>&1; then
+        ensure_command curl curl
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+        source_cargo_env
+        echo "Rust toolchain installed successfully"
+    elif command -v rustup >/dev/null 2>&1; then
+        echo "Rust already installed, updating..."
+        rustup update stable
+        rustup default stable
+    fi
+}
+
 # All of step 1, extracted so a standalone component can bootstrap its own
 # prerequisites by calling the exact same routine.
 install_dependencies() {
@@ -672,13 +748,15 @@ install_dependencies() {
         sudo curl -fL --retry 3 'https://gitlab.freedesktop.org/wayland/wayland-protocols/-/raw/main/staging/ext-background-effect/ext-background-effect-v1.xml?inline=false' -o /usr/share/wayland-protocols/staging/ext-background-effect/ext-background-effect-v1.xml
     fi
 
-    # Install libdisplay-info3 and libdisplay-info-dev (needed by Niri). Debian
-    # often ships versions too old for Niri, so fall back to the pool .deb.
-    echo "Installing libdisplay-info-dev and libdisplay-info3..."
-    # Check the development package first: if apt's version is too old, the
-    # runtime library is fetched from the pool as well (see install_pool_deb).
-    install_pool_deb libdisplay-info-dev
-    install_pool_deb libdisplay-info3
+    if [ "$NIRI_PACKAGE" = false ]; then
+        # Install libdisplay-info3 and libdisplay-info-dev (needed by Niri). Debian
+        # often ships versions too old for Niri, so fall back to the pool .deb.
+        echo "Installing libdisplay-info-dev and libdisplay-info3..."
+        # Check the development package first: if apt's version is too old, the
+        # runtime library is fetched from the pool as well (see install_pool_deb).
+        install_pool_deb libdisplay-info-dev
+        install_pool_deb libdisplay-info3
+    fi
 
     # wlroots for Noctalia Greeter. The greeter pins a single wlroots major
     # version, which Debian 13 does not carry (it ships an older one), so ask
@@ -714,17 +792,8 @@ install_dependencies() {
         fi
     fi
 
-    # Install Rust toolchain
-    echo "Installing Rust toolchain..."
-    if ! command -v rustc &> /dev/null; then
-        ensure_command curl curl
-        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
-        source_cargo_env
-        echo "Rust toolchain installed successfully"
-    else
-        echo "Rust already installed, updating..."
-        rustup update stable
-        rustup default stable
+    if [ "$NIRI_PACKAGE" = false ] || [ "$INSTALL_YAZI" = true ]; then
+        install_rust_toolchain
     fi
 
     # Install just (build tool required by Noctalia). Prefer the distribution
@@ -736,6 +805,9 @@ install_dependencies() {
         if sudo apt-get install -y --no-install-recommends just 2>/dev/null && command -v just &> /dev/null; then
             echo "just installed successfully"
         else
+            if ! command -v cargo >/dev/null 2>&1; then
+                install_rust_toolchain
+            fi
             cargo install just
             echo "just installed successfully"
         fi
@@ -746,6 +818,12 @@ install_dependencies() {
 
 # Detect Debian version and set wlroots variables
 detect_wlroots_version
+
+# Stop before changing the system if the old source install would take precedence.
+if [ "$NIRI_PACKAGE" = true ] &&
+    { [ "$INSTALL_NIRI" = true ] || [ "$UPGRADE_MODE" = "niri" ] || [ "$UPGRADE_MODE" = "all" ]; }; then
+    check_niri_package_migration
+fi
 
 # Handle upgrade mode
 if [ -n "$UPGRADE_MODE" ]; then
@@ -811,16 +889,14 @@ if [ "$INSTALL_DEPS" = true ] && ask_skip "system dependencies (build tools, Rus
     install_dependencies
 fi
 
-# Install Niri (build from source)
+# Install Niri using the selected method.
 if [ "$INSTALL_NIRI" = true ]; then
     echo ""
     echo "[2/4] Niri compositor"
-fi
-if [ "$INSTALL_NIRI" = true ] && ask_skip "Niri compositor (build from source)"; then
-    # Ensure Rust is in PATH
-    source_cargo_env
-
-    build_niri
+    if ask_skip "Niri compositor"; then
+        build_component niri
+        NIRI_INSTALLED=true
+    fi
 fi
 
 # Install Noctalia
@@ -845,7 +921,7 @@ fi
 cd "$ORIG_PWD"
 
 # Apply niri configuration (only if niri was installed)
-if [ "$INSTALL_NIRI" = true ]; then
+if [ "$NIRI_INSTALLED" = true ]; then
     echo ""
     if [ -f "$SCRIPT_DIR/config.kdl" ]; then
         read -r -p "Do you want to apply the niri configuration (config.kdl)? (Y/n): " config_response || true
@@ -1114,7 +1190,10 @@ TIMER_EOF
 fi
 
 # Optional: Install wayland-session desktop entry
-if [ "$INSTALL_DESKTOP_ENTRY" = true ]; then
+if [ "$INSTALL_DESKTOP_ENTRY" = true ] &&
+    { [ "$NIRI_PACKAGE" = true ] || dpkg-query -S /usr/share/wayland-sessions/niri.desktop >/dev/null 2>&1; }; then
+    echo "Skipping the custom Niri desktop entry; use the one shipped by the Niri package."
+elif [ "$INSTALL_DESKTOP_ENTRY" = true ]; then
     echo ""
     echo "================================================"
     echo "Installing Wayland Session Desktop Entry"
@@ -1126,7 +1205,7 @@ if [ "$INSTALL_DESKTOP_ENTRY" = true ]; then
 [Desktop Entry]
 Name=Niri
 Comment=A scrollable-tiling Wayland compositor
-Exec=/usr/local/bin/niri
+Exec=/usr/local/bin/niri-session
 Type=Application
 DesktopNames=niri
 DESKTOP_EOF

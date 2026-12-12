@@ -37,6 +37,45 @@ chmod +x install.sh
 With no arguments the script installs the four core components: system
 dependencies, Niri, Noctalia and Noctalia Greeter.
 
+### Use a packaged Niri instead
+
+The default builds Niri from source. To skip that build on **Debian Sid** or
+another supported Debian release, first configure an APT repository that
+provides `niri` for your release and architecture. For example, see the
+[DankLinux Debian instructions](https://duxlabs.dev/docs/1.6/danklinux/#debian)
+and select your release. DankLinux is a third-party repository, not part of
+Debian; it also publishes a Debian 13 build, so Sid is not required just to use
+a binary. Do not use the Sid repository on Debian 13.
+
+```bash
+sudo apt update
+apt-cache policy niri
+apt-get -s install niri
+
+./install.sh --niri-package                     # All core components; only Niri uses APT
+./install.sh --niri-package --menu              # Select 2 to install just the packaged Niri
+./install.sh --niri-package --upgrade niri      # Install or upgrade just the Niri package
+./install.sh --niri-package --upgrade all       # Update Niri via APT, rebuild the others
+```
+
+The script does not add repositories or keys. APT installs Niri and its runtime
+dependencies (including XWayland Satellite with the DankLinux package). The
+package supplies its own `niri-session`, systemd units, and login entry. APT
+failure stops the script; omit `--niri-package` to choose the source build
+instead. Keep using the flag on later script upgrades if you want Niri to
+stay package-managed, or update it through your normal APT workflow. Noctalia
+and its greeter still build from source; the greeter still needs wlroots 0.20.
+
+**Switching from a source install:** From another graphical session or a TTY,
+review and move the old files reported by the script to a backup location
+before retrying. This can include `/usr/local/bin/niri` and `niri-session`,
+the user `niri.service` and `niri-shutdown.target`, and a manually generated
+`niri.desktop` pointing to `/usr/local`. The script never deletes these files
+or stops a running session. Keep your `~/.config/niri/config.kdl`. Run
+`systemctl --user daemon-reload` as your desktop user after moving the old
+units, then check `command -v niri` and use the packaged login entry or
+`/usr/bin/niri-session` from a TTY.
+
 ### Selecting Components
 
 Passing **any** `--install-*`, `--remove-gnome`, `--apply-fixes` or `--upgrade`
@@ -54,10 +93,8 @@ components, each behind a prompt) or with individual flags. `--menu` cannot be
 combined with `--install-*`, `--upgrade`, `--apply-fixes` or `--remove-gnome`;
 the script rejects that combination instead of silently discarding flags.
 
-If a build component (`--install-niri`, `--install-noctalia`,
-`--install-noctalia-greeter`, `--upgrade …`, `--install-yazi`) is requested on a
-machine without its toolchain, the dependency step is run automatically so the
-build can succeed on a minimal installation.
+When an individual source build is selected and its tools are missing, the
+script runs the dependency step to bootstrap it.
 
 ### Interactive Menu
 
@@ -173,12 +210,15 @@ Installs all required build tools and libraries:
   `cargo install just`; required by Noctalia and skipped when already on `PATH`)
 
 ### [2/4] Niri Compositor
-Builds and installs the Niri Wayland compositor from source:
+By default, builds and installs the Niri Wayland compositor from source:
 - Clones from [YaLTeR/niri](https://github.com/YaLTeR/niri)
 - Builds with Cargo in release mode
 - Installs the binary, an executable `niri-session`, the portal config, and the
   `niri.service` / `niri-shutdown.target` user units (with `ExecStart` pointing
   at `/usr/local/bin/niri`) so `niri-session` works from a TTY
+
+With `--niri-package`, the script skips the Niri build and its
+`libdisplay-info-dev` setup. Other selected components may still need build tools.
 
 ### [3/4] Noctalia
 Builds and installs Noctalia v5 from source:
@@ -262,8 +302,8 @@ repositories if that trust model is not acceptable for your machine.
 - **NOT installed by default** - must be explicitly requested
 - Creates `/usr/share/wayland-sessions/niri.desktop` (creating the directory if
   a minimal install does not have it yet)
-- Points `Exec` at the absolute `/usr/local/bin/niri`, since display managers do
-  not always run sessions through a login `PATH`
+- Points `Exec` at `/usr/local/bin/niri-session` so the source build starts
+  through the session wrapper. Skipped for a package-owned desktop entry.
 - Allows selecting Niri from display manager login screen (GDM, SDDM, LightDM, etc.)
 - Useful if you have an existing graphical environment and want to add Niri as a session option
 - Not needed for minimal installations that boot directly to console
@@ -314,7 +354,8 @@ The script includes an upgrade mode to update already-installed components:
 ./install.sh --upgrade all            # Updates all components
 ```
 
-**Note**: When using `--upgrade`, only the specified components are updated. Other installation options are ignored.
+**Note**: When using `--upgrade`, only the specified components are updated.
+`--niri-package` changes how Niri is updated; other install options are ignored.
 
 ## Configuration
 
@@ -421,8 +462,9 @@ run the individual steps (`./install.sh --install-niri`) and skip the greeter.
 
 ## Testing
 
-The test suite runs entirely against stubbed system commands, so it is safe to
-run on a machine that has nothing installed — it never touches the real system:
+The runner discovers the checked-in `test_*.sh` files. The Niri install tests
+use a temporary home and stub out privileged commands and toolchain calls;
+they do not install packages or start a desktop session.
 
 ```bash
 bash tests/run_tests.sh
@@ -430,20 +472,11 @@ bash tests/run_tests.sh
 
 | Test | What it covers |
 |------|----------------|
-| `test_help_output.sh` | `--help` text and the flags it advertises |
-| `test_menu_source.sh` | menu entries and how selections are parsed |
-| `test_greeter_source.sh` | greeter-specific code paths present in `install.sh` |
-| `test_debian_detection.sh` | codename → wlroots version mapping, including a missing `os-release` |
-| `test_shellcheck.sh` | lints `install.sh` and the tests (skipped if shellcheck is absent) |
-| `test_sandbox_run.sh` | end-to-end runs of every flag against stubbed commands |
-| `test_idempotency.sh` | re-running a step does not duplicate or corrupt its output |
-| `test_sid_support.sh` | static checks for the Debian Sid / minimal-install fixes |
-
-`sandbox_run.sh` and `idempotency.sh` share `tests/lib/sandbox.sh`, which points
-`HOME` and `TMPDIR` at a throwaway directory and puts stubs for `sudo`, `apt`,
-`git`, `cargo`, `wget` and friends on `PATH`. Its `sudo` stub refuses any path
-under `/etc`, `/usr`, `/bin` and `/sbin`, so a mistake in a test cannot modify
-the host.
+| `test_help_output.sh` | `--help` text and advertised flags |
+| `test_menu_source.sh` | Menu entries and selection parsing |
+| `test_debian_detection.sh` | Debian codename and wlroots detection |
+| `test_niri_package.sh` | APT install and upgrade, source dispatch, and migration blockers |
+| `test_shellcheck.sh` | Lints installer and tests when ShellCheck is available |
 
 Install the linter to get the full suite:
 
@@ -564,17 +597,12 @@ The script backs up files before overwriting them, next to the original:
 ├── install.sh          # Main installation script
 ├── config.kdl          # Niri configuration (pre-configured for Noctalia)
 ├── tests/              # Test scripts (bash-based assertions)
-│   ├── run_tests.sh    # Runs every test below
-│   ├── lib/
-│   │   └── sandbox.sh  # Shared harness: stubbed PATH + temporary HOME/TMPDIR
+│   ├── run_tests.sh    # Runs checked-in test_*.sh files
+│   ├── test_debian_detection.sh
 │   ├── test_help_output.sh
 │   ├── test_menu_source.sh
-│   ├── test_greeter_source.sh
-│   ├── test_debian_detection.sh
-│   ├── test_shellcheck.sh
-│   ├── test_sandbox_run.sh
-│   ├── test_idempotency.sh
-│   └── test_sid_support.sh
+│   ├── test_niri_package.sh
+│   └── test_shellcheck.sh
 └── README.md           # This file
 ```
 
